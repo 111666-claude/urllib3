@@ -13,6 +13,7 @@ import zlib
 from contextlib import contextmanager
 from http.client import HTTPMessage as _HttplibHTTPMessage
 from http.client import HTTPResponse as _HttplibHTTPResponse
+from http.client import IncompleteRead as _HttplibIncompleteRead
 from socket import timeout as SocketTimeout
 
 if typing.TYPE_CHECKING:
@@ -1394,6 +1395,22 @@ class HTTPResponse(BaseHTTPResponse):
             raise ProtocolError(
                 "Response chunk size line exceeded maximum allowed length"
             ) from None
+
+        # RFC 9112 terminates the chunk-size line with CRLF. ``readline``
+        # also returns a line ended by a bare LF or a final unterminated
+        # fragment at EOF; accepting those would let a desynchronized or
+        # truncated frame be parsed as a valid chunk length.
+        if not line.endswith(b"\r\n"):
+            self.close()
+            if line:
+                raise ProtocolError(
+                    "Invalid chunked response: chunk size line is not "
+                    "terminated by CRLF"
+                ) from None
+            else:
+                # Truncated at start of next chunk
+                raise ProtocolError("Response ended prematurely") from None
+
         line = line.split(b";", 1)[0]
         try:
             chunk_size = line.rstrip()
@@ -1409,12 +1426,36 @@ class HTTPResponse(BaseHTTPResponse):
                 # Truncated at start of next chunk
                 raise ProtocolError("Response ended prematurely") from None
 
+    def _read_chunk_terminator(self) -> None:
+        """
+        Read the CRLF terminating a chunk's data and verify it exactly.
+
+        RFC 9112 requires every ``chunk-data`` block to be followed by CRLF.
+        The streaming parser used to discard the two bytes unconditionally,
+        so a corrupted separator (for example ``XX`` in place of ``\\r\\n``)
+        was accepted and the following framing could be misparsed as the end
+        of the response body.
+        """
+        try:
+            terminator = self._fp._safe_read(2)  # type: ignore[union-attr]
+        except _HttplibIncompleteRead:
+            # The separator is truncated before its full two bytes arrived.
+            # Close the response so the connection is not reused, then let
+            # ``_error_catcher`` wrap the low-level error.
+            self.close()
+            raise
+        if terminator != b"\r\n":
+            self.close()
+            raise ProtocolError(
+                "Invalid chunked response: expected CRLF after chunk data"
+            ) from None
+
     def _handle_chunk(self, amt: int | None) -> bytes:
         returned_chunk = None
         if amt is None:
             chunk = self._fp._safe_read(self.chunk_left)  # type: ignore[union-attr]
             returned_chunk = chunk
-            self._fp._safe_read(2)  # type: ignore[union-attr] # Toss the CRLF at the end of the chunk.
+            self._read_chunk_terminator()
             self.chunk_left = None
         elif self.chunk_left is not None and amt < self.chunk_left:
             value = self._fp._safe_read(amt)  # type: ignore[union-attr]
@@ -1422,12 +1463,12 @@ class HTTPResponse(BaseHTTPResponse):
             returned_chunk = value
         elif amt == self.chunk_left:
             value = self._fp._safe_read(amt)  # type: ignore[union-attr]
-            self._fp._safe_read(2)  # type: ignore[union-attr] # Toss the CRLF at the end of the chunk.
+            self._read_chunk_terminator()
             self.chunk_left = None
             returned_chunk = value
         else:  # amt > self.chunk_left
             returned_chunk = self._fp._safe_read(self.chunk_left)  # type: ignore[union-attr]
-            self._fp._safe_read(2)  # type: ignore[union-attr] # Toss the CRLF at the end of the chunk.
+            self._read_chunk_terminator()
             self.chunk_left = None
         return returned_chunk  # type: ignore[no-any-return]
 
